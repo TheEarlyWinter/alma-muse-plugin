@@ -1,0 +1,178 @@
+{
+  "id": "alma-muse-plugin",
+  "name": "Alma Muse",
+  "version": "0.1.0",
+  "description": "Connect your personal Muse (muse.ai) agent to Alma via local muse-cli bridge.",
+  "author": "TheEarlyWinter",
+  "main": "main.ts",
+  "type": [
+    "provider",
+    "integration",
+    "ui"
+  ],
+  "engines": {
+    "alma": ">=0.1.0"
+  },
+  "permissions": [
+    "providers:manage",
+    "network:localhost",
+    "network:fetch",
+    "shell:execute",
+    "chat:read",
+    "notifications",
+    "system:openExternal"
+  ],
+  "activationEvents": [
+    "onStartup"
+  ],
+  "contributes": {
+    "providers": [
+      {
+        "id": "muse-ai",
+        "name": "Muse",
+        "authType": "none"
+      }
+    ],
+    "commands": [
+      {
+        "id": "status",
+        "title": "Muse: Show status",
+        "category": "Muse"
+      },
+      {
+        "id": "openPanel",
+        "title": "Muse: Open control panel",
+        "category": "Muse"
+      },
+      {
+        "id": "reconnect",
+        "title": "Muse: Reconnect gateway",
+        "category": "Muse"
+      }
+    ],
+    "configuration": {
+      "title": "Muse",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Muse provider and bridge."
+        },
+        "port": {
+          "type": "number",
+          "default": 49726,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Local loopback port for the provider."
+        },
+        "musePythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Python executable in the uv muse-cli environment."
+        },
+        "replyTimeoutSec": {
+          "type": "number",
+          "default": 180,
+          "minimum": 10,
+          "maximum": 1800,
+          "description": "Maximum wait for a reply in seconds."
+        },
+        "smoothStream": {
+          "type": "boolean",
+          "default": true,
+          "description": "Stream long replies in smaller pieces."
+        },
+        "cleanContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Strip Alma host context envelopes (emotion, fatigue, memories, thread id, local attachment hints) from outgoing Muse messages."
+        },
+        "keepTimestampHint": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optionally keep a minimal local timestamp line when cleanContext is enabled."
+        },
+        "uploadMedia": {
+          "type": "boolean",
+          "default": true,
+          "description": "Upload inbound images and local Alma attachments to Muse workspace."
+        },
+        "downloadMedia": {
+          "type": "boolean",
+          "default": true,
+          "description": "Download media attached to Muse replies."
+        },
+        "enableApprovals": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show pending Muse approvals in Alma."
+        },
+        "proactivePush": {
+          "type": "boolean",
+          "default": true,
+          "description": "Deliver proactive Muse messages to Alma."
+        },
+        "syncExternalUserMessages": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mirror messages sent on official Muse clients into Alma as native right-side user turns paired with Muse replies."
+        },
+        "downloadExternalUserMedia": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also download and relay attachments sent from official Muse clients into the Alma thread (off by default; placeholders are always shown)."
+        },
+        "systemNotifyMode": {
+          "type": "string",
+          "enum": ["off", "urgent", "all"],
+          "default": "urgent",
+          "description": "System notification level for proactive Muse messages and approvals."
+        },
+        "choiceReplyMapping": {
+          "type": "boolean",
+          "default": true,
+          "description": "Map bare numeric replies (e.g. 1, 2) to the latest Muse option choice text."
+        },
+        "enableTelemetry": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record sanitized per-turn latency metrics to latency.jsonl."
+        },
+        "defaultNotifyThreadId": {
+          "type": "string",
+          "default": "",
+          "description": "Default Alma thread for Muse notifications."
+        },
+        "sessionRoutingMode": {
+          "type": "string",
+          "enum": [
+            "main",
+            "side_chat"
+          ],
+          "default": "main",
+          "description": "Use the main chat or create and reuse a Side Chat for each non-DM thread."
+        },
+        "museWebUrl": {
+          "type": "string",
+          "default": "https://muse.ai",
+          "description": "Muse web app URL."
+        },
+        "mcpEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the local /mcp Streamable HTTP orchestration endpoint for Muse (Bearer token auth)."
+        },
+        "mcpBaseUrl": {
+          "type": "string",
+          "default": "https://muse.example.com",
+          "description": "Public HTTPS base URL for the Muse MCP connector (used for panel display and Origin allowlist)."
+        },
+        "mcpWakeOnComplete": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically wake Muse via local muse-cli bridge when watched Alma/Herdr tasks finish or await input."
+        }
+      }
+    }
+  }
+}

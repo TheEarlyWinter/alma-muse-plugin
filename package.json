@@ -1,0 +1,10 @@
+{
+  "name": "alma-muse-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Alma local provider and native Muse (muse.ai) bridge plugin powered by muse-cli",
+  "scripts": {
+    "test": "node --test"
+  }
+}
