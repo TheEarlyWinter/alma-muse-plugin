@@ -186,3 +186,7 @@ The test script runs `node --test`. It does not replace a connection check with 
 ## License
 
 [MIT](./LICENSE) © 2026-2027 TheEarlyWinter
+
+---
+
+Co-authored with [@TheHakimi](https://github.com/TheHakimi).
