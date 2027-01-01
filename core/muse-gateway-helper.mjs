@@ -28,7 +28,7 @@ def call(gw, method, body):
     reply = gw.call_json(method, body=body)
     if not isinstance(reply, dict) or reply.get('ok') is False:
         return {}
-    # muse-cli 0.3.41 unwraps result in call_json; accept the wire envelope too.
+    # muse-cli 0.3.44 unwraps result in call_json; accept the wire envelope too.
     result = reply.get('result', reply)
     return result if isinstance(result, dict) else {}
 

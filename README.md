@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Alma](https://img.shields.io/badge/Alma-%3E%3D0.1.0-5356a4.svg)](./manifest.json)
-[![muse-cli](https://img.shields.io/badge/muse--cli-0.3.41-16755f.svg)](https://github.com/nikships/muse-cli)
+[![muse-cli](https://img.shields.io/badge/muse--cli-0.3.44-16755f.svg)](https://github.com/nikships/muse-cli)
 
 Talk to your personal **[muse.ai](https://muse.ai)** assistant in **[Alma](https://alma.now)**. Select the **Muse** model or give it a dedicated **@muse** bot. Watch replies stream in, receive proactive messages and generated files, and review cloud approvals in the side panel.
 
@@ -51,7 +51,7 @@ The plugin forwards **only the last user message’s text and references to its 
 You need **Alma ≥ 0.1.0**, a working `alma` CLI, a personal account with access to Muse, [uv](https://docs.astral.sh/uv/) and Python ≥ 3.10. The plugin itself has no third-party npm dependencies. Install the pinned [muse-cli](https://github.com/nikships/muse-cli) version:
 
 ```bash
-uv tool install muse-cli==0.3.41
+uv tool install muse-cli==0.3.44
 muse-cli --version
 ```
 
@@ -182,6 +182,10 @@ npm test
 ```
 
 The test script runs `node --test`. It does not replace a connection check with your own account.
+
+## Acknowledgments
+
+Thanks to the [Alma](https://alma.now/) team for the plugin APIs that let Muse run inside Alma chats and the side panel. Thanks also to the maintainers of [muse-cli](https://github.com/nikships/muse-cli) for the Python bridge and gateway client that power streaming replies, conversation sync, and approvals.
 
 ## License
 

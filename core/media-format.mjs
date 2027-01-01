@@ -271,6 +271,11 @@ export function formatExternalUserMessage(messages, { museWebUrl = 'https://muse
   const blocks = [];
   for (const m of list) {
     const parts = [];
+    if (m?.reply_to) {
+      const source = m.quoteSource;
+      const label = source?.role === 'user' ? '自己' : 'Muse';
+      parts.push(source ? `> 回复 ${label}：${source.preview}\n` : '> 回复了一条消息（原文暂不可用）\n');
+    }
     const text = typeof m?.text === 'string' ? m.text.replaceAll('\r\n', '\n').trim() : '';
     if (text) parts.push(text);
     for (const file of Array.isArray(m?.files) ? m.files : []) {

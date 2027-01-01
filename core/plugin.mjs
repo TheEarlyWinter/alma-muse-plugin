@@ -196,7 +196,7 @@ export async function activate(context, deps = {}) {
       systemNotifyMode: settings.systemNotifyMode, onChoicesObserved: (sid, state) => compat.rememberChoices(sid, state),
       fetchImpl: deps.fetchImpl, almaApiBase: deps.almaApiBase, onChange: update })
     approvals = keep(new ApprovalsManager({ bridge, enabled: settings.enableApprovals, logger,
-      remind: (text, valid) => proactive.remind(text, valid) }))
+      remind: (text, valid, options) => proactive.remind(text, valid, options) }))
     const origins = keep(new OriginBinder(context))
     compat = new OpenAICompatServer({ ...common, ...conversation, mirror, origins, getThreadTitle: id => threadTitles.get(id),
       uploadMedia: settings.uploadMedia, replyTimeoutSec: settings.replyTimeoutSec,

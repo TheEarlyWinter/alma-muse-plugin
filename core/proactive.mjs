@@ -23,6 +23,7 @@ export class ProactiveSync {
   #consumed = new Set()
   #pending = new Set()
   #pendingUsers = new Map()
+  #quoteSources = new Map()
   #queue = []
   #timer
   #gate
@@ -81,6 +82,7 @@ export class ProactiveSync {
       for (const entry of entries) clearTimeout(entry.timer)
     }
     this.#pendingUsers.clear()
+    this.#quoteSources.clear()
   }
 
   queuedCount() { return this.#queue.length }
@@ -146,6 +148,32 @@ export class ProactiveSync {
       key, sessionId: sessionId || null, seq: m.seq, files: Array.isArray(m.files) ? m.files : [],
       text: this.#formatMessage(m), createdAt: this.now(),
     }
+  }
+
+  #rememberSource(sessionId, m) {
+    const id = m.message_id ?? m.id
+    if (!id || !m.final || !['assistant', 'user'].includes(m.role) || m.widget) return
+    const key = JSON.stringify([resolveSessionKey(sessionId), id])
+    const text = stripHatchWidgetMarkers(m.text).replace(/\s+/g, ' ').trim()
+    const chars = Array.from(text.slice(0, 400))
+    const preview = chars.slice(0, 160).join('') + (chars.length > 160 ? '…' : '')
+    this.#quoteSources.set(key, { seq: m.seq, role: m.role, preview: preview || (m.files?.length ? '[附件]' : '[非文本消息]') })
+    if (this.#quoteSources.size > 256) this.#quoteSources.delete(this.#quoteSources.keys().next().value)
+  }
+
+  async #withQuote(sessionId, m) {
+    if (!m.reply_to) return m
+    const key = JSON.stringify([resolveSessionKey(sessionId), m.reply_to])
+    if (!this.#quoteSources.has(key) && typeof this.bridge.history === 'function'
+        && resolveSessionKey(this.bridge.currentSessionId) === resolveSessionKey(sessionId)) {
+      try {
+        const page = await this.bridge.history({ sessionId, beforeSeq: m.seq, limit: 80 })
+        const source = page?.messages?.find(row => (row.message_id ?? row.id) === m.reply_to)
+        if (source) this.#rememberSource(sessionId, source)
+      } catch { /* A missing preview must not prevent the reply from being mirrored. */ }
+    }
+    const source = this.#quoteSources.get(key)
+    return { ...m, quoteSource: source?.seq < m.seq ? source : null }
   }
 
   #makeMirrorItem(sessionId, users, assistantMessage) {
@@ -243,6 +271,7 @@ export class ProactiveSync {
     return this.#serialize(async () => {
       const lastSeen = await this.stateStore.getLastSeenSeq(sessionId)
       const validMessages = messages.filter(m => Number.isSafeInteger(m?.seq) && m.seq > 0)
+      if (this.#canMirror()) for (const m of validMessages) this.#rememberSource(sessionId, m)
       const maxSeq = validMessages.reduce((max, m) => Math.max(max, m.seq), 0)
       if (lastSeen === 0) {
         await this.stateStore.advanceLastSeenSeq(sessionId, maxSeq)
@@ -281,7 +310,7 @@ export class ProactiveSync {
             this.markConsumed(sessionId, m.seq)
             continue
           }
-          batchUsers.push(m)
+          batchUsers.push(await this.#withQuote(sessionId, m))
           continue
         }
         if (this.#pending.has(key) || this.#consumed.has(key) || await this.stateStore.hasDeliveredPush(key)) continue
@@ -308,6 +337,7 @@ export class ProactiveSync {
 
   #receive = ({ session_id: sessionId, message: m } = {}) => {
     if (!this.enabled || m?.final !== true || !Number.isSafeInteger(m.seq) || m.seq <= 0) return
+    if (this.#canMirror()) this.#rememberSource(sessionId, m)
     const key = keyOf(sessionId, m.seq)
     if (m.role === 'user') {
       if (!this.#canMirror()) return
@@ -324,7 +354,8 @@ export class ProactiveSync {
           this.markConsumed(sessionId, m.seq)
           return
         }
-        this.#bufferExternalUser(sessionId, m)
+        const user = await this.#withQuote(sessionId, m)
+        if (this.#canMirror()) this.#bufferExternalUser(sessionId, user)
       })
       return
     }
@@ -351,8 +382,8 @@ export class ProactiveSync {
   }
 
   // Approval reminders share the delivery policy and busy queue, but stay out of chat context.
-  remind(text, valid = () => true, { isApproval = true } = {}) {
-    return this.#serialize(() => this.#route({ kind: 'notify', orderSeq: 0, text, valid, isApproval, createdAt: this.now(), noContext: true }))
+  remind(text, valid = () => true, { isApproval = true, sessionId } = {}) {
+    return this.#serialize(() => this.#route({ kind: 'notify', orderSeq: 0, text, valid, isApproval, sessionId, createdAt: this.now(), noContext: true }))
   }
 
   #alertFor(item) {
@@ -412,7 +443,7 @@ export class ProactiveSync {
 
   async #route(item) {
     item.generation = this.#generation
-    item.threadId = item.kind === 'mirror_pair'
+    item.threadId = item.kind === 'mirror_pair' || item.isApproval
       ? await this.#targetForSession(item.sessionId)
       : await this.#target()
     if (!this.enabled || item.generation !== this.#generation) return

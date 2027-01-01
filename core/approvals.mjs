@@ -73,7 +73,9 @@ export class ApprovalsManager {
       const text = [...new Set([row.title, row.action, row.summary].filter(Boolean))].join(' · ').slice(0, 240)
       const valid = () => !this.#disposed && this.enabled && this.#rows.has(id)
         && !expired(this.#rows.get(id), this.now()) && this.#rows.get(id).revision === row.revision
-      Promise.resolve().then(() => valid() && this.remind(`Muse 待审批：${text}\n请在侧边控制面板处理，或打开 muse.ai 查看。`, valid, { isApproval: true }))
+      const options = { isApproval: true }
+      if (row.session_id) options.sessionId = row.session_id
+      Promise.resolve().then(() => valid() && this.remind(`Muse 待审批：${text}\n请在侧边控制面板处理，或打开 muse.ai 查看。`, valid, options))
         .catch(() => this.logger?.warn?.('Muse approval reminder failed'))
     }
   }

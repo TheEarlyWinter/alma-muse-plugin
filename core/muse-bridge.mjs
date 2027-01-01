@@ -46,7 +46,7 @@ export function resolveMusePython({
   }
   const file = candidates.find(candidate => typeof candidate === 'string' && candidate.trim() && existsImpl(candidate))
   if (!file) {
-    throw new Error('Muse Python not found. Install with `uv tool install muse-cli==0.3.41` or set musePythonPath / ALMA_MUSE_PYTHON to the Python executable.')
+    throw new Error('Muse Python not found. Install with `uv tool install muse-cli==0.3.44` or set musePythonPath / ALMA_MUSE_PYTHON to the Python executable.')
   }
   return file
 }

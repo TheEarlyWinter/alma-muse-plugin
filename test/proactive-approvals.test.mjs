@@ -391,3 +391,15 @@ test('timed approval expiry removes the item and cancels a stale busy reminder',
   approvals.dispose()
   assert.equal(bridge.listenerCount('approvals'), 0)
 })
+
+test('0.3.44 side-chat approvals prefer the mapped thread and keep default routing for main', async t => {
+  const { bridge, sync, stateStore, notices } = await setup(t)
+  await stateStore.setMappedSession('thread01', 'side')
+  const approvals = new ApprovalsManager({ bridge, remind: (...args) => sync.remind(...args) })
+  t.after(() => approvals.dispose())
+  bridge.emit('approvals', { pending: [row('a', { session_id: 'side' }), row('b')] })
+  await delay(0)
+  await sync.drain()
+  assert.deepEqual(notices.map(n => n.threadId), ['thread01', 'target01'])
+  assert.ok(notices.every(n => n.noContext))
+})

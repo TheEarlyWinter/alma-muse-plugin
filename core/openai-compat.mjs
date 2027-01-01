@@ -65,6 +65,13 @@ export function cleanAlmaUserText(rawText, { cleanContext = true, keepTimestampH
     : body
 }
 
+// muse-cli 0.3.44 keeps a completed reply in draft while product links
+// resolve. SSE cannot retract a placeholder, even when split across appends.
+function stableDraft(text) {
+  const index = text.search(/\bproduct\b|\b(?:p|pr|pro|prod|produ|produc)$/)
+  return index < 0 ? text : text.slice(0, index).trimEnd()
+}
+
 export function sliceForSmoothStream(text) {
   if (text.length <= 80) return [text]
   const chars = Array.from(text)
@@ -962,7 +969,7 @@ export class OpenAICompatServer {
       if (hasHatchWidgetMarker(rawFull) && !m.choices?.length) unresolvedWidgetSeqs.add(m.seq)
       const snapshot = kind === 'draft' && snapshots.get(id)
       const full = snapshot && rawFull && snapshot.startsWith(rawFull) ? snapshot : rawFull
-      const cleanFull = stripHatchWidgetMarkers(full, { streaming: !final })
+      const cleanFull = stripHatchWidgetMarkers(final ? full : stableDraft(full), { streaming: !final })
       const prev = emitted.get(m.seq) ?? ''
       if (cleanFull.length > prev.length) {
         const delta = cleanFull.startsWith(prev) ? cleanFull.slice(prev.length) : ''

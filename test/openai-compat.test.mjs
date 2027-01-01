@@ -1077,3 +1077,19 @@ test('cold subscription waits for acknowledgement before sending, with history f
     assert.equal(streamText(res), '01见过雪的蓝鲸')
   }
 })
+
+test('0.3.44 holds split product placeholders until the final link replaces them', async t => {
+  const { server, bridge } = setup(t)
+  const sent = once(bridge, 'sent')
+  const { res, done } = request(server, { stream: true })
+  await sent
+  for (const text of ['推荐 p', '推荐 prod', '推荐 product，价格 10 元']) {
+    bridge.msg(11, text, {}, null, 'draft')
+  }
+  await delay(0)
+  assert.equal(streamText(res), '推荐')
+  const final = '推荐 [椅子](https://example.test/chair)，价格 10 元'
+  bridge.msg(11, final)
+  await done
+  assert.equal(streamText(res), final)
+})

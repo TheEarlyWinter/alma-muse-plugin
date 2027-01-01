@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Alma](https://img.shields.io/badge/Alma-%3E%3D0.1.0-5356a4.svg)](./manifest.json)
-[![muse-cli](https://img.shields.io/badge/muse--cli-0.3.41-16755f.svg)](https://github.com/nikships/muse-cli)
+[![muse-cli](https://img.shields.io/badge/muse--cli-0.3.44-16755f.svg)](https://github.com/nikships/muse-cli)
 
 在 **[Alma](https://alma.now)** 里直接和你在 **[muse.ai](https://muse.ai)** 上的个人助手对话。选用 **Muse** 模型，或把它绑定到专属的 **@muse** Bot，即可看见流式回复、接收主动消息和生成的文件，在侧栏处理云端审批。
 
@@ -51,7 +51,7 @@ flowchart LR
 需要 **Alma ≥ 0.1.0**、可用的 `alma` CLI、能正常使用 Muse 的个人账号，以及 [uv](https://docs.astral.sh/uv/) 和 Python ≥ 3.10。插件本身没有第三方 npm 依赖。请安装指定版本的 [muse-cli](https://github.com/nikships/muse-cli)：
 
 ```bash
-uv tool install muse-cli==0.3.41
+uv tool install muse-cli==0.3.44
 muse-cli --version
 ```
 
@@ -182,6 +182,10 @@ npm test
 ```
 
 测试脚本执行 `node --test`，不替代真实账号的连接验证。
+
+## 致谢
+
+感谢 [Alma](https://alma.now/) 团队提供插件接口，让我们能把 Muse 接入 Alma 的聊天窗口和侧边面板。也感谢 [muse-cli](https://github.com/nikships/muse-cli) 的维护者提供 Python 桥接服务和网关客户端，支持流式回复、会话同步和审批操作。
 
 ## License
 

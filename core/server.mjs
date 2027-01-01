@@ -40,6 +40,7 @@ export class MuseServer {
       }
       return json(res, 200, {
         ok: true, provider: 'muse-ai', version: this.version,
+        ...(this.bridge.bridgeVersion ? { bridgeVersion: this.bridge.bridgeVersion } : {}),
         latency: this.telemetry?.lastSummary() ?? null,
         connectionState: this.bridge.connectionState, vmId: this.bridge.vmId ?? null,
         pendingApprovals: this.approvals?.pending.length ?? 0, queuedProactive: this.proactive?.queuedCount() ?? 0,

@@ -376,3 +376,38 @@ test('跨端镜像无缝联动版块1 AskUserQuestion 卡片，且 opened 离线
   assert.equal(tc.function.name, 'AskUserQuestion')
   assert.deepEqual(JSON.parse(tc.function.arguments).questions[0].options, [{ label: '上午' }, { label: '下午' }])
 })
+
+test('official reply mirrors its exact earlier source, including across reconnect, without cloud resend', async t => {
+  const { bridge, proactive, stateStore, timeline, mirrorResponses } = await createMirrorRig(t)
+  await stateStore.advanceLastSeenSeq(null, 10)
+  const source = { seq: 8, id: 'original', role: 'assistant', final: true, text: '第一行\n第二行 [[hatch_widget:demo]]' }
+  const user = { seq: 11, role: 'user', final: true, text: '再说说', reply_to: 'original' }
+  const answer = { seq: 12, role: 'assistant', final: true, text: '好' }
+  bridge.emit('opened', { session_id: null, messages: [answer, user, source] })
+  await proactive.drain()
+  await Promise.all(mirrorResponses.pending)
+  assert.equal(timeline[0].text, '> 回复 Muse：第一行 第二行\n\n再说说')
+  assert.equal(timeline[1].text, '好')
+  assert.equal(bridge.sent.length, 0)
+})
+
+test('live replies resolve a missing source from same-session history and never quote another session', async t => {
+  const { bridge, proactive, stateStore, timeline, mirrorResponses } = await createMirrorRig(t)
+  await stateStore.advanceLastSeenSeq(null, 10)
+  bridge.emit('opened', { session_id: 'side', messages: [{ seq: 2, id: 'old', final: true, role: 'assistant', text: '其他会话' }] })
+  const calls = []
+  bridge.history = async opts => {
+    calls.push(opts)
+    if (opts.beforeSeq === 12) throw Error('offline')
+    return { messages: [{ seq: 3, id: 'old', final: true, role: 'user', text: '原话' }] }
+  }
+  for (const [seq, reply_to] of [[11, 'old'], [12, 'missing']]) {
+    bridge.emit('message', { session_id: null, message: { seq, reply_to, role: 'user', final: true, text: '补充' } })
+  }
+  bridge.emit('message', { session_id: null, message: { seq: 13, role: 'assistant', final: true, text: '收到' } })
+  await proactive.drain()
+  await Promise.all(mirrorResponses.pending)
+  assert.deepEqual(calls.map(c => [c.sessionId, c.beforeSeq]), [[null, 11], [null, 12]])
+  assert.equal(timeline[0].text, '> 回复 自己：原话\n\n补充\n\n> 回复了一条消息（原文暂不可用）\n\n补充')
+  assert.equal(bridge.sent.length, 0)
+})
