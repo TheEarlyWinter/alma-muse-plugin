@@ -972,3 +972,108 @@ test('pre-send transport error retries once via ensureConnected, while timeout n
   assert.match(timedOut.text(), /超时/)
   assert.equal(calls, 3, 'timeout must NEVER trigger a second cloud send')
 })
+
+test('streaming strips raw [[hatch_widget:...]] markers and hydrates late-arriving option widgets into AskUserQuestion cards', async t => {
+  const { server, bridge } = setup(t, { settleMs: 15, widgetRetryDelayMs: 15 })
+  const historyCalls = []
+  let historyAttempts = 0
+  bridge.history = async opts => {
+    historyCalls.push(opts)
+    historyAttempts += 1
+    if (historyAttempts === 1) {
+      return { messages: [{ seq: 21, id: 'm21', role: 'assistant', final: true, text: '你先选方向。\n\n[[hatch_widget:widget-abc123def456]]', choices: [] }] }
+    }
+    return {
+      messages: [{
+        seq: 21, id: 'm21', role: 'assistant', final: true, text: '你先选方向。',
+        choices: [{ id: 'widget-abc123def456', options: ['选择绿茶', '选择咖啡'], selected: null }],
+      }],
+    }
+  }
+  bridge.once('sent', () => {
+    bridge.msg(21, '你先选方向。\n\n[[hatch_', {}, null, 'draft')
+    bridge.msg(21, '你先选方向。\n\n[[hatch_widget:widget-abc123def456]]', {}, null, 'draft')
+    // Final arrives BEFORE Muse attaches payload.widgets -> bridge.py leaves raw marker and empty choices.
+    bridge.msg(21, '你先选方向。\n\n[[hatch_widget:widget-abc123def456]]', { id: 'm21', choices: [] })
+  })
+
+  const res = await request(server, {
+    stream: true,
+    messages: [{ role: 'user', content: '选方向' }], tools: askTools,
+  }).done
+  assert.equal(streamText(res), '你先选方向。')
+  assert.doesNotMatch(streamText(res), /hatch_widget/)
+  assert.equal(historyCalls.length, 2)
+  assert.equal(historyCalls[0].beforeSeq, 22)
+  const toolFrame = res.frames().find(f => f.delta?.tool_calls)
+  assert.ok(toolFrame, 'hydrated late option widget must emit AskUserQuestion tool_call')
+  const toolCall = toolFrame.delta.tool_calls[0]
+  assert.equal(toolCall.function.name, 'AskUserQuestion')
+  const parsedArgs = JSON.parse(toolCall.function.arguments)
+  assert.deepEqual(parsedArgs.questions[0].options.map(o => o.label), ['选择绿茶', '选择咖啡'])
+  assert.equal(res.frames().at(-1).finish_reason, 'tool_calls')
+})
+
+test('live snapshots require a matching history draft, stream before final and stop with the turn', async t => {
+  const { server, bridge } = setup(t)
+  let emit, watchSignal
+  bridge.watchReply = async (sid, signal, receive) => {
+    watchSignal = signal
+    emit = (text, id = 'a', session_id = sid) => receive({ event: 'snapshot', session_id, id, text })
+  }
+  const sent = once(bridge, 'sent')
+  const { res, done } = request(server, { stream: true })
+  await sent
+  await delay(0)
+  emit('正文第一段')
+  emit('其他会话', 'a', 'other')
+  emit('无关推送', 'push')
+  assert.equal(streamText(res), '')
+  bridge.msg(11, '正文', { id: 'a' }, null, 'draft')
+  await delay(0)
+  assert.equal(streamText(res), '正文第一段')
+  emit('正文第一段第二段')
+  emit('正文第一段第二段')
+  bridge.msg(11, '正文第一段', { id: 'a' }, null, 'draft')
+  await delay(0)
+  assert.equal(streamText(res), '正文第一段第二段')
+  bridge.msg(11, '正文第一段第二段。', { id: 'a' })
+  emit('正文第一段第二段。迟到')
+  await done
+  assert.equal(streamText(res), '正文第一段第二段。')
+  assert.equal(watchSignal.aborted, true)
+})
+
+test('subscription failure leaves history delivery intact and never resends', async t => {
+  const { server, bridge } = setup(t)
+  bridge.watchReply = async () => { throw new Error('offline') }
+  bridge.once('sent', () => bridge.msg(11, '正常回复'))
+  const res = await request(server, { stream: true }).done
+  assert.equal(streamText(res), '正常回复')
+  assert.equal(bridge.sent.length, 1)
+})
+
+test('cold subscription waits for acknowledgement before sending, with history fallback', async t => {
+  for (const ready of [true, false]) {
+    const { server, bridge } = setup(t)
+    let release, receive
+    const gate = new Promise(resolve => { release = resolve })
+    bridge.watchReply = (sid, signal, callback) => { receive = callback }
+    bridge.waitForWatch = () => gate
+    bridge.once('sent', () => {
+      bridge.msg(11, '01见', { id: 'whale' }, null, 'draft')
+      if (ready) receive({ event: 'snapshot', session_id: null, id: 'whale', text: '01见过雪' })
+    })
+    const { res, done } = request(server, { stream: true })
+    await delay(20)
+    assert.equal(bridge.sent.length, 0)
+    assert.equal(typeof receive, 'function')
+    release(ready)
+    await delay(10)
+    assert.equal(bridge.sent.length, 1)
+    assert.equal(streamText(res), ready ? '01见过雪' : '01见')
+    bridge.msg(11, '01见过雪的蓝鲸', { id: 'whale' })
+    await done
+    assert.equal(streamText(res), '01见过雪的蓝鲸')
+  }
+})

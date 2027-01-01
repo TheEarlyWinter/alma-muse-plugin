@@ -716,3 +716,42 @@ test('actual Python helper: exact chunk flags, empty file, both response envelop
     if (mode !== 'auth') assert.equal(result.calls.at(-1), 'close')
   }
 })
+
+test('embedded watch helper isolates session, skips partial starts and appends ordered Unicode', async t => {
+  let python
+  try { python = resolveMusePython() } catch { return t.skip('No Muse Python interpreter available') }
+  const { MUSE_GATEWAY_HELPER_PY } = await import('../core/muse-gateway-helper.mjs')
+  const source = await fs.readFile(new URL('../core/muse-gateway-helper.py', import.meta.url), 'utf8')
+  assert.equal(MUSE_GATEWAY_HELPER_PY, source.replaceAll('\r\n', '\n'))
+  const fake = `
+import sys, types, json
+class G:
+ def close(self): pass
+ def subscribe_raw(self, name, body, on_record, **kw):
+  assert name == 'chat.subscribe' and body['session_id'] == 'side'
+  on_record(json.dumps(dict(type='res',payload=dict(session_id='side',is_thread=True,subscribed=True))))
+  for k,s,v in [('text_append','side','missed'),('message_start','side',''),('text_append','main','bad'),('text_append','side','你'),('text_append','side','好🐟'),('message_done','side',''),('text_append','side','late')]:
+   on_record(json.dumps(dict(event='delta.'+k,payload=dict(session_id=s,message_id='m',text=v))))
+sys.modules['muse_cli']=types.SimpleNamespace(cli=types.SimpleNamespace(connect=lambda c:G(),load_config=lambda:{}))
+`
+  const bridge = new MuseBridgeClient({ helperCommand: python, helperArgs: ['-B', '-c', fake + MUSE_GATEWAY_HELPER_PY] })
+  const received = []
+  await bridge.watchReply('side', new AbortController().signal, row => received.push(row.text))
+  assert.deepEqual(received, ['你', '你好🐟'])
+})
+
+test('warm subscription reuses its process without carrying text across turns', async t => {
+  const helper = `
+    let n = 0
+    setInterval(() => console.log(JSON.stringify({event:'append',session_id:null,id:'m',text:String(++n)})), 30)
+  `
+  const bridge = new MuseBridgeClient({ helperCommand: process.execPath, helperArgs: ['-e', helper] })
+  t.after(() => bridge.stop())
+  bridge.warmMain()
+  const next = () => new Promise(resolve => {
+    const turn = new AbortController()
+    bridge.watchReply(null, turn.signal, row => { turn.abort(); resolve(row.text) })
+  })
+  assert.equal(await next(), '1')
+  assert.equal(await next(), '2')
+})

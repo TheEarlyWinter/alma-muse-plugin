@@ -130,7 +130,7 @@ alma bot create "Muse" --slug muse --model "plugin:alma-muse-plugin:muse-ai:muse
 | `port` | `49726` | 本地监听端口，范围 `1024–65535`，仅绑定 `127.0.0.1`。 |
 | `musePythonPath` | `""` | 指向安装了 `muse-cli` 的 Python 解释器。留空自动查找。 |
 | `replyTimeoutSec` | `180` | 单轮处理超时秒数，范围 `10–1800`，包括附件回传时间。 |
-| `smoothStream` | `true` | 将较长的增量文本拆成小段输出；关闭不影响接收草稿。 |
+| `smoothStream` | `true` | 将较长的更新拆成小段输出。流式请求会独立订阅 `chat.subscribe`，匹配到同一会话的历史草稿后转发实时正文。关闭平滑显示不影响订阅。订阅不可用时继续轮询历史。 |
 | `cleanContext` | `true` | 即时。向 Muse 发送前剥离 Alma 宿主上下文壳和本机附件路径提示；未消费到有效 Muse origin 票据的请求不会清洗。 |
 | `keepTimestampHint` | `false` | 即时。启用 `cleanContext` 时，在用户正文前保留一行极简本地时间。 |
 | `uploadMedia` | `true` | 即时。将粘贴的图片和允许目录内的 Alma 附件上传到 Muse 云端工作区。 |

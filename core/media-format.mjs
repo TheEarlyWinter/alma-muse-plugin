@@ -44,6 +44,34 @@ function singleLine(value) {
   return typeof value === 'string' ? value.replace(/[\r\n]+/g, ' ').trim() : '';
 }
 
+const HATCH_WIDGET_RE = /[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?/g;
+const HATCH_WIDGET_OPEN_PREFIXES = ['[[hatch_widget:', '[hatch_widget:'];
+
+export function hasHatchWidgetMarker(text) {
+  if (typeof text !== 'string' || !text) return false;
+  return /\[\[?hatch_widget:[^\]\s]+\]\]?/.test(text);
+}
+
+function trimTrailingIncompleteWidget(text) {
+  const lastOpen = text.lastIndexOf('[');
+  if (lastOpen === -1) return text;
+  const start = lastOpen > 0 && text[lastOpen - 1] === '[' ? lastOpen - 1 : lastOpen;
+  const tail = text.slice(start);
+  const isPartialPrefix = HATCH_WIDGET_OPEN_PREFIXES.some(prefix => prefix.startsWith(tail));
+  const isPartialBody = /^\[\[?hatch_widget:[^\]\s]*\]?$/.test(tail);
+  if (!isPartialPrefix && !isPartialBody) return text;
+  // Also hold back whitespace/newlines immediately preceding a trailing widget marker.
+  return text.slice(0, start).replace(/[ \t\r\n]+$/, '');
+}
+
+export function stripHatchWidgetMarkers(text, { streaming = false } = {}) {
+  if (typeof text !== 'string' || !text) return '';
+  let cleaned = text.replace(HATCH_WIDGET_RE, '');
+  if (streaming) cleaned = trimTrailingIncompleteWidget(cleaned);
+  if (cleaned !== text) cleaned = cleaned.replace(/\n{3,}/g, '\n\n');
+  return streaming ? cleaned.replace(/[ \t\r\n]+$/, '') : cleaned.trimEnd();
+}
+
 function httpsLink(value) {
   if (typeof value !== 'string' || !/^https:\/\//i.test(value) || /[\s\\]/.test(value)) return '';
   try {

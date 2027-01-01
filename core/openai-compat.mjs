@@ -3,7 +3,8 @@ import { performance } from 'node:perf_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { relayMedia } from './alma-cli.mjs'
 import { buildAskUserQuestionArgs, buildUploadedAttachmentPrompt, extractInboundAttachments,
-  extractPendingChoiceGroups, extractReplyQuote, formatMuseExtras, resolveChoiceReply } from './media-format.mjs'
+  extractPendingChoiceGroups, extractReplyQuote, formatMuseExtras, hasHatchWidgetMarker,
+  resolveChoiceReply, stripHatchWidgetMarkers } from './media-format.mjs'
 import { randomToken, resolveSessionKey } from './state.mjs'
 
 const AUTH = 'Muse 的 Cookie 已过期。请更新 ~/.config/muse-cli/cookies.txt，再在控制面板点击「重新连接」或执行 Muse: Reconnect gateway。'
@@ -292,11 +293,11 @@ export class OpenAICompatServer {
     replyTimeoutSec = 180, smoothStream = true, cleanContext = true, keepTimestampHint = false,
     uploadMedia = true, museWebUrl = 'https://muse.ai', allowedAttachmentRoots,
     downloadMedia = true, settleMs = 1300, keepAliveMs = 5000, reconnectMs = 25000, offlineGraceMs = 20000,
-    onConsumedSeq, onTurnStart, onTurnComplete, onActivity, logger }) {
+    widgetRetryDelayMs = 450, onConsumedSeq, onTurnStart, onTurnComplete, onActivity, logger }) {
     Object.assign(this, { bridge, stateStore, origins, runner, downloadDir, localApiKey, replyTimeoutSec,
       uploadMedia, museWebUrl, allowedAttachmentRoots, telemetry, mirror, choiceReplyMapping, discoverDmThreadId, getThreadTitle,
       smoothStream, cleanContext, keepTimestampHint, downloadMedia, settleMs, keepAliveMs, reconnectMs, offlineGraceMs,
-      onConsumedSeq, onTurnStart, onTurnComplete, onActivity, logger })
+      widgetRetryDelayMs, onConsumedSeq, onTurnStart, onTurnComplete, onActivity, logger })
     // These two listeners must also see history and pushes between turns.
     bridge.on('message', this.#onMessage)
     bridge.on('opened', this.#onOpened)
@@ -613,7 +614,7 @@ export class OpenAICompatServer {
           this.onConsumedSeq?.(sessionId, m.seq)
         }
         this.#rememberMessage(sessionId, m)
-        const text = typeof m.text === 'string' ? m.text : ''
+        const text = stripHatchWidgetMarkers(typeof m.text === 'string' ? m.text : '')
         if (text) {
           if (wroteAny) out.add('\n\n')
           out.add(text, !m.commentary && timing.first_body_ms === null ? firstBody : undefined)
@@ -813,8 +814,14 @@ export class OpenAICompatServer {
   async #listen({ outbound, threadId, out, signal, consumed, sessionId, files, timing, canAskCard = false }) {
     const session = resolveSessionKey(sessionId)
     const same = data => resolveSessionKey(data?.session_id) === session
-    const lengths = new Map()
+    const emitted = new Map()
+    // Live seq numbers belong to the subscription. Only history can authorize a
+    // message for this turn (baseline, push filtering and session routing).
+    const live = new AbortController()
+    const draftsById = new Map()
+    const snapshots = new Map()
     const extras = new Map()
+    const unresolvedWidgetSeqs = new Set()
     let latestPendingChoices = null
     const collectExtras = m => {
       const options = { museWebUrl: this.museWebUrl }
@@ -825,6 +832,7 @@ export class OpenAICompatServer {
         if (text) extras.set(`card:${m.card.id ?? m.card.card_id ?? text}`, text)
       }
       if (m.choices?.length) {
+        unresolvedWidgetSeqs.delete(m.seq)
         const groups = extractPendingChoiceGroups(m.choices)
         const cardArgs = canAskCard ? buildAskUserQuestionArgs(groups) : null
         const text = formatMuseExtras({ ...m, card: undefined }, { ...options, includePendingChoices: !cardArgs })
@@ -839,6 +847,48 @@ export class OpenAICompatServer {
           }
         } else if (latestPendingChoices && (groups.length > 4 || (m.message_id ?? m.id ?? null) === latestPendingChoices.messageId)) {
           latestPendingChoices = null
+        }
+      }
+    }
+    const hydrateLateWidgets = async () => {
+      if (!unresolvedWidgetSeqs.size || typeof this.bridge.history !== 'function') return
+      const seenFilePaths = new Set(files.map(f => f?.path).filter(Boolean))
+      for (let attempt = 0; attempt < 2 && unresolvedWidgetSeqs.size > 0 && !signal.aborted; attempt += 1) {
+        if (attempt > 0 && this.widgetRetryDelayMs > 0) {
+          try { await sleep(this.widgetRetryDelayMs, null, { signal }) } catch { return }
+        }
+        const maxSeq = Math.max(...unresolvedWidgetSeqs)
+        let res
+        try {
+          res = await cancellable(this.bridge.history({
+            sessionId,
+            limit: Math.min(20, unresolvedWidgetSeqs.size + 4),
+            beforeSeq: maxSeq + 1,
+          }), signal)
+        } catch {
+          return
+        }
+        for (const m of Array.isArray(res?.messages) ? res.messages : []) {
+          if (!unresolvedWidgetSeqs.has(m?.seq)) continue
+          if (m.choices?.length || m.card) {
+            collectExtras(m)
+            if (Array.isArray(m.choices) && m.choices.length) {
+              const opts = pendingOptions(m.choices)
+              const messageId = m.message_id ?? m.id
+              if (opts.length) this.rememberChoices(sessionId, { options: opts, messageId })
+            }
+          }
+          if (Array.isArray(m.files)) {
+            for (const f of m.files) {
+              if (f?.path && !seenFilePaths.has(f.path)) {
+                seenFilePaths.add(f.path)
+                files.push(f)
+              }
+            }
+          }
+          if (m.choices?.length || m.card || !hasHatchWidgetMarker(m.text)) {
+            unresolvedWidgetSeqs.delete(m.seq)
+          }
         }
       }
     }
@@ -888,7 +938,7 @@ export class OpenAICompatServer {
       const final = kind === 'message' && m.final === true
       const presentation = m.widget === true && m.card
       if (kind === 'delta.presentation' && !presentation) return
-      if (formal && !openDrafts.has(m.seq) && !lengths.has(m.seq) && !m.files?.length && !m.widget && !m.card && !m.choices?.length) return
+      if (formal && !openDrafts.has(m.seq) && !emitted.has(m.seq) && !m.files?.length && !m.widget && !m.card && !m.choices?.length) return
       if (!consumed.has(m.seq)) {
         consumed.add(m.seq)
         this.onConsumedSeq?.(sessionId, m.seq)
@@ -901,14 +951,33 @@ export class OpenAICompatServer {
         clearTimeout(settle)
         settle = undefined
       }
-      const full = typeof m.text === 'string' ? m.text : ''
-      const length = lengths.get(m.seq) ?? 0
-      if (full.length > length) {
-        if (lastSeq === undefined) this.#activity('replying', threadId)
-        if (lastSeq !== undefined && lastSeq !== m.seq) out.add('\n\n')
-        out.add(full.slice(length), !m.commentary && timing.first_body_ms === null ? firstBody : undefined)
-        lastSeq = m.seq
-        lengths.set(m.seq, full.length)
+      const rawFull = typeof m.text === 'string' ? m.text : ''
+      const id = m.message_id ?? m.id
+      if (id && final) {
+        draftsById.delete(id)
+        snapshots.delete(id)
+      } else if (id && kind === 'draft') {
+        draftsById.set(id, m)
+      }
+      if (hasHatchWidgetMarker(rawFull) && !m.choices?.length) unresolvedWidgetSeqs.add(m.seq)
+      const snapshot = kind === 'draft' && snapshots.get(id)
+      const full = snapshot && rawFull && snapshot.startsWith(rawFull) ? snapshot : rawFull
+      const cleanFull = stripHatchWidgetMarkers(full, { streaming: !final })
+      const prev = emitted.get(m.seq) ?? ''
+      if (cleanFull.length > prev.length) {
+        const delta = cleanFull.startsWith(prev) ? cleanFull.slice(prev.length) : ''
+        if (delta) {
+          if (kind === 'live' || full !== rawFull) {
+            timing.live_updates = (timing.live_updates ?? 0) + 1
+            timing.first_live_ms ??= received
+            timing.last_live_ms = received
+          }
+          if (lastSeq === undefined) this.#activity('replying', threadId)
+          if (lastSeq !== undefined && lastSeq !== m.seq) out.add('\n\n')
+          out.add(delta, !m.commentary && timing.first_body_ms === null ? firstBody : undefined)
+          lastSeq = m.seq
+          emitted.set(m.seq, cleanFull)
+        }
       }
       if (final || presentation) collectExtras(m)
       if (!final) return
@@ -958,6 +1027,33 @@ export class OpenAICompatServer {
     const release = this.onTurnStart?.(sessionId)
     for (const [name, listener] of Object.entries(events)) this.bridge.on(name, listener)
     try {
+      if (out.stream && typeof this.bridge.watchReply === 'function') {
+        const onRecord = record => {
+          if (finished || signal.aborted || !same(record) || record.event !== 'snapshot') return
+          const { id, text } = record
+          if (!id || typeof text !== 'string' || text.length > 65536) return
+          if (!snapshots.has(id) && snapshots.size >= 8) snapshots.delete(snapshots.keys().next().value)
+          snapshots.set(id, text)
+          const draft = draftsById.get(id)
+          if (draft && openDrafts.has(draft.seq) && lastSeq === draft.seq) {
+            accept('live', { session_id: sessionId, message: { ...draft, text } })
+          }
+        }
+        // Missing message_start makes the subsequent appends unusable. Attach
+        // the listener before send, but let history take over on timeout.
+        try {
+          Promise.resolve(this.bridge.watchReply(sessionId, live.signal, onRecord)).catch(() => {})
+          if (this.bridge.waitForWatch) {
+            const waiting = timing.elapsed()
+            const ready = await cancellable(this.bridge.waitForWatch(sessionId), signal)
+            timing.watch_ready = ready
+            timing.watch_wait_ms = timing.elapsed() - waiting
+          }
+        } catch {
+          if (signal.aborted) throw signal.reason
+        }
+      }
+      signal.throwIfAborted()
       const sendOnce = async () => {
         const sending = Promise.resolve(this.bridge.send(outbound))
         return cancellable(Promise.race([sending, done.then(reason => { throw new Error(reason) })]), signal)
@@ -980,10 +1076,12 @@ export class OpenAICompatServer {
       release?.()
       const reason = await cancellable(done, signal)
       if (reason) throw new Error(reason)
+      await hydrateLateWidgets()
       for (const text of extras.values()) out.note(text)
       return latestPendingChoices
     } finally {
       finished = true
+      live.abort()
       clearTimeout(settle)
       clearOfflineGrace()
       for (const [name, listener] of Object.entries(events)) this.bridge.off(name, listener)

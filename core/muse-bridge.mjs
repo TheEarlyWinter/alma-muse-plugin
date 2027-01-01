@@ -111,6 +111,7 @@ export class MuseBridgeClient extends EventEmitter {
   #resume = { initialSessionId: null, initialLimit: 40 }
   #stderr = []
   #helpers = new Set()
+  #watch
   #sideChatsInFlight = new Map()
   #options
 
@@ -369,6 +370,8 @@ export class MuseBridgeClient extends EventEmitter {
   }
 
   stop() {
+    this.#watch?.controller.abort()
+    this.#watch = undefined
     this.#stopEpoch++
     clearTimeout(this.#retryTimer)
     this.#retryTimer = undefined
@@ -474,8 +477,8 @@ export class MuseBridgeClient extends EventEmitter {
     })
   }
 
-  history({ limit = 40, beforeSeq } = {}) {
-    return this.#withChat(undefined, () => this.call('history', { limit, before_seq: beforeSeq }))
+  history({ limit = 40, beforeSeq, sessionId } = {}) {
+    return this.#withChat(sessionId, () => this.call('history', { limit, before_seq: beforeSeq }))
   }
 
   newChat(title) {
@@ -491,8 +494,77 @@ export class MuseBridgeClient extends EventEmitter {
     return this.call('download', { path, dir, byte_len: byteLen })
   }
 
-  // One-shot gateway requests must not queue behind a long-running send or switch its Tracker.
-  async #gateway(request, timeoutMs) {
+  // Reuse only the transport. Never carry text or callbacks across turns.
+  warmMain() {
+    if (!this.#watch) this.#subscription(null)
+  }
+
+  #subscription(sessionId) {
+    if (this.#watch?.sessionId === sessionId && Date.now() < this.#watch.reuseUntil) return this.#watch
+    this.#watch?.controller.abort()
+    const watch = { sessionId, controller: new AbortController(), ready: deferred(),
+      reuseUntil: Date.now() + 145000 }
+    this.#watch = watch
+    const idle = () => {
+      clearTimeout(watch.timer)
+      watch.timer = setTimeout(() => {
+        if (this.#watch === watch) this.#watch = undefined
+        watch.controller.abort()
+      }, 90000)
+      watch.timer.unref?.()
+    }
+    watch.idle = idle
+    idle()
+    watch.done = this.#gateway({ op: 'watch', session_id: sessionId }, 185000, {
+      signal: watch.controller.signal, onRecord: row => {
+        if (row.event === 'ready' && row.session_id === sessionId) watch.ready.resolve(true)
+        else watch.receive?.(row)
+      },
+    }).catch(() => {}).finally(() => {
+      watch.ready.resolve(false)
+      clearTimeout(watch.timer)
+      if (this.#watch === watch) this.#watch = undefined
+    })
+    return watch
+  }
+
+  async waitForWatch(sessionId, timeoutMs = 4000) {
+    const watch = this.#watch
+    if (!watch || watch.sessionId !== sessionId) return false
+    let timer
+    try {
+      const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) })
+      return await Promise.race([watch.ready.promise, timeout]) && this.#watch === watch
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  watchReply(sessionId, signal, onRecord) {
+    if (signal.aborted) return
+    const watch = this.#subscription(sessionId)
+    clearTimeout(watch.timer)
+    const buffers = new Map()
+    const append = record => {
+      if (record.event !== 'append' || record.session_id !== sessionId || typeof record.text !== 'string') return
+      if (!buffers.has(record.id) && buffers.size >= 8) return
+      const text = (buffers.get(record.id) ?? '') + record.text
+      if (text.length > 65536) return
+      buffers.set(record.id, text)
+      onRecord({ ...record, event: 'snapshot', text: text.trimStart() })
+    }
+    watch.receive = append
+    const detach = () => {
+      if (watch.receive !== append) return
+      watch.receive = undefined
+      if (this.#watch === watch) watch.idle()
+    }
+    signal.addEventListener('abort', detach, { once: true })
+    return watch.done.finally(() => signal.removeEventListener('abort', detach))
+  }
+
+  async #gateway(request, timeoutMs, { signal, onRecord } = {}) {
+    if (signal?.aborted) return
     if (this.#stopTask) throw stoppedError()
     const { helperCommand, helperArgs, pythonPath, env, cwd } = this.#options
     const input = JSON.stringify(request)
@@ -514,6 +586,8 @@ export class MuseBridgeClient extends EventEmitter {
     }
     const job = { abort, closed: deferred() }
     this.#helpers.add(job)
+    const stop = () => abort(stoppedError())
+    signal?.addEventListener('abort', stop, { once: true })
     const timer = setTimeout(() => abort(new MuseBridgeError('Muse gateway helper timed out', { kind: 'timeout' })), timeoutMs)
     child.once('close', code => job.closed.resolve(code))
     child.on('error', error => abort(new MuseBridgeError('Muse gateway helper failed', { kind: 'spawn', code: error.code })))
@@ -524,6 +598,17 @@ export class MuseBridgeClient extends EventEmitter {
     child.stdout.setEncoding('utf8').on('data', text => {
       if (failure) return
       output += text
+      if (onRecord) {
+        let end
+        while ((end = output.indexOf('\n')) >= 0) {
+          const line = output.slice(0, end)
+          output = output.slice(end + 1)
+          try {
+            const record = JSON.parse(line)
+            if (record.event) onRecord(record)
+          } catch { return pipeFailed() }
+        }
+      }
       if (output.length > 65536) abort(new MuseBridgeError('Oversized Muse gateway reply'))
     })
     try {
@@ -532,9 +617,11 @@ export class MuseBridgeClient extends EventEmitter {
       pipeFailed()
     }
     const code = await job.closed.promise
+    signal?.removeEventListener('abort', stop)
     clearTimeout(timer)
     this.#helpers.delete(job)
     if (failure) throw failure
+    if (onRecord) return
     let response
     try {
       response = JSON.parse(output)

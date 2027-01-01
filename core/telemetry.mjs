@@ -6,8 +6,9 @@ const MAX_RECENT = 50;
 const METRICS = [
   'queue_wait_ms', 'upload_ms', 'send_rpc_ms', 'first_draft_ms', 'first_body_ms',
   'download_ms', 'total_ms', 'attachments_in', 'attachments_out',
+  'live_updates', 'first_live_ms', 'last_live_ms', 'watch_wait_ms',
 ];
-const FLAGS = ['stream', 'cancelled', 'choice_mapped', 'in_reply_to_matched'];
+const FLAGS = ['stream', 'cancelled', 'choice_mapped', 'in_reply_to_matched', 'watch_ready'];
 const STATUS = new Set(['ok', 'success', 'done', 'completed', 'cancelled', 'canceled', 'aborted', 'timeout', 'failed', 'error']);
 const ERRORS = new Set(['timeout', 'cancelled', 'aborted', 'rpc_error', 'upload_error', 'download_error', 'bridge_error', 'internal_error']);
 

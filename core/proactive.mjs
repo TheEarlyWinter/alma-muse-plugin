@@ -1,5 +1,6 @@
 import { discoverMuseBot, getThreadRunStatus, notifyThread, relayMedia, sendThreadMessage } from './alma-cli.mjs'
-import { classifyUrgency, formatExternalUserMessage, formatMuseExtras } from './media-format.mjs'
+import { classifyUrgency, formatExternalUserMessage, formatMuseExtras,
+  hasHatchWidgetMarker, stripHatchWidgetMarkers } from './media-format.mjs'
 import { isNotifyThreadId, latestKnownMuseThread, resolveSessionKey } from './state.mjs'
 
 const MAX_QUEUE = 32
@@ -118,8 +119,21 @@ export class ProactiveSync {
 
   #formatMessage(m) {
     const extras = formatMuseExtras(m, { museWebUrl: this.museWebUrl })
-    return [typeof m.text === 'string' ? m.text.trim() : '', extras].filter(Boolean).join('\n\n') ||
+    const cleanText = stripHatchWidgetMarkers(typeof m.text === 'string' ? m.text : '')
+    return [cleanText, extras].filter(Boolean).join('\n\n') ||
       (m.files?.length ? 'Muse 发来了附件。' : 'Muse 有一条新消息。')
+  }
+
+  async #hydrateMessageWidgets(sessionId, m) {
+    if (!hasHatchWidgetMarker(m?.text) || m?.choices?.length || typeof this.bridge?.history !== 'function') return m
+    try {
+      const res = await this.bridge.history({ sessionId, limit: 4, beforeSeq: m.seq + 1 })
+      const fresh = Array.isArray(res?.messages) ? res.messages.find(row => row?.seq === m.seq) : null
+      if (fresh && (fresh.choices?.length || fresh.card || fresh.files?.length)) {
+        return { ...m, ...fresh }
+      }
+    } catch {}
+    return m
   }
 
   #makeItem(sessionId, m, key = keyOf(sessionId, m.seq)) {
@@ -326,8 +340,9 @@ export class ProactiveSync {
         await gate
         const last = await cursor
         if (last === null || m.seq <= last || this.#consumed.has(key) || await this.stateStore.hasDeliveredPush(key)) return
-        const pairedUsers = this.#canMirror() && !m.push ? this.#takePendingUsersBefore(sessionId, m.seq) : []
-        item = pairedUsers.length ? this.#makeMirrorItem(sessionId, pairedUsers, m) : this.#makeItem(sessionId, m, key)
+        const hydrated = await this.#hydrateMessageWidgets(sessionId, m)
+        const pairedUsers = this.#canMirror() && !hydrated.push ? this.#takePendingUsersBefore(sessionId, hydrated.seq) : []
+        item = pairedUsers.length ? this.#makeMirrorItem(sessionId, pairedUsers, hydrated) : this.#makeItem(sessionId, hydrated, key)
         await this.#route(item)
       } finally {
         if (!item || !this.#queue.includes(item)) this.#pending.delete(key)

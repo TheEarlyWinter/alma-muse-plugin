@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildAskUserQuestionArgs, buildUploadedAttachmentPrompt, defaultAttachmentRoots, extractInboundAttachments,
   extractPendingChoiceGroups, formatByteSize, formatExternalUserMessage, formatMuseExtras,
+  hasHatchWidgetMarker, stripHatchWidgetMarkers,
   classifyUrgency, resolveChoiceReply, extractReplyQuote,
 } from '../core/media-format.mjs'
 
@@ -227,4 +228,25 @@ test('native image and file prompt markers use workspace-relative paths and clou
     { path: `${root}b.pdf`, filename: 'b.pdf', mimeType: 'application/pdf', kind: 'file' },
   ]), `[image:image/png ${root}a.png] (已上传至云端工作区: ${root}a.png)\n` +
       `[file:application/pdf ${root}b.pdf] (已上传至云端工作区: ${root}b.pdf)`)
+})
+
+test('hatch_widget marker detection and streaming-safe stripping hold back partial tags without harming normal brackets', () => {
+  assert.equal(hasHatchWidgetMarker('正文\n\n[[hatch_widget:widget-abc123def456]]'), true)
+  assert.equal(stripHatchWidgetMarkers('    code\n\n\n    more'), '    code\n\n\n    more')
+  assert.equal(hasHatchWidgetMarker('普通 [括号] 文本'), false)
+
+  // Streaming chunks split across the widget marker remain strictly monotonic and never leak raw syntax.
+  const chunks = [
+    '你先选方向。',
+    '你先选方向。\n\n[',
+    '你先选方向。\n\n[[hatch_',
+    '你先选方向。\n\n[[hatch_widget:widget-abc',
+    '你先选方向。\n\n[[hatch_widget:widget-abc123def456]',
+    '你先选方向。\n\n[[hatch_widget:widget-abc123def456]]',
+  ]
+  for (const chunk of chunks) {
+    assert.equal(stripHatchWidgetMarkers(chunk, { streaming: true }), '你先选方向。')
+  }
+  assert.equal(stripHatchWidgetMarkers('普通 [说明]', { streaming: true }), '普通 [说明]')
+  assert.equal(stripHatchWidgetMarkers('正文\n\n[[hatch_widget:widget-1]]\n\n尾注', { streaming: false }), '正文\n\n尾注')
 })

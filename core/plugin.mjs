@@ -302,7 +302,10 @@ export async function activate(context, deps = {}) {
       if (!disposed) return bridge.start()
     }).catch(() => {
       if (!disposed) logger?.warn?.('Muse bridge unavailable; use the control panel to reconnect')
-    }).finally(update)
+    }).finally(() => {
+      update()
+      if (!disposed && bridge.connectionState === 'online') bridge.warmMain?.()
+    })
     await active
     return { dispose, server, bridge, proactive, approvals, mcp, mcpStore, watcher }
   } catch (error) {

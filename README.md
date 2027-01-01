@@ -130,7 +130,7 @@ Edit these in Alma's plugin settings. Defaults come from [manifest.json](./manif
 | `port` | `49726` | Local port, `1024–65535`. The listener binds only to `127.0.0.1`. |
 | `musePythonPath` | `""` | Python interpreter with `muse-cli` installed. Leave empty for automatic discovery. |
 | `replyTimeoutSec` | `180` | Per-turn timeout in seconds, `10–1800`, including attachment delivery. |
-| `smoothStream` | `true` | Split long text updates into smaller chunks. Turning this off does not disable drafts. |
+| `smoothStream` | `true` | Split long updates into smaller chunks. Streaming requests independently use `chat.subscribe` after matching a history draft in the same session. Disabling smoothing keeps live delivery enabled. History polling continues if the subscription fails. |
 | `cleanContext` | `true` | Live. Strip Alma host context envelopes and local attachment path hints before sending text to Muse. Requests without a consumed Muse origin ticket are never cleaned. |
 | `keepTimestampHint` | `false` | Live. When `cleanContext` is enabled, keep one minimal local timestamp line before the user text. |
 | `uploadMedia` | `true` | Live. Upload pasted images and local Alma attachments from allowed directories to the Muse workspace. |
