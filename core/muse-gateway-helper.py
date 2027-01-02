@@ -8,7 +8,9 @@ import sys
 
 
 ROOT = 'workspace/your_files/alma_uploads/'
-CHUNK_BYTES = 196608
+# muse-cli sends each request in one unchunked Noise frame (<= 65,535 B ciphertext / 65,519 B plaintext).
+# 45 KiB raw -> 61,440 B base64, leaving > 3 KiB headroom for JSON, protobuf headers and the AEAD tag.
+CHUNK_BYTES = 46080
 ERRORS = {
     'auth': 'Muse authentication required',
     'gateway': 'Muse gateway request failed',
@@ -31,21 +33,39 @@ def call(gw, method, body):
     return result if isinstance(result, dict) else {}
 
 
-def upload(gw, path, data, size):
+def cleanup_partial(gw, path):
+    try:
+        call(gw, 'fs.delete', {'path': path, 'recursive': False})
+    except Exception:
+        pass
+
+
+def upload(gw, path, data, size, cli=None):
     total = 0
+    created = False
     # Even an empty file needs one create/truncate request.
-    for offset in range(0, max(len(data), 1), size):
-        chunk = data[offset:offset + size]
-        first = offset == 0
-        result = call(gw, 'fs.write', {
-            'path': path, 'overwrite': first, 'append': not first, 'create_parent': first,
-            'data_base64': base64.b64encode(chunk).decode('ascii'),
-        })
-        written = result.get('bytes_written')
-        if (type(written) is not int or written != len(chunk)
-                or result.get('path') not in (path, '/' + path)):
-            return failure('gateway')
-        total += written
+    try:
+        for offset in range(0, max(len(data), 1), size):
+            chunk = data[offset:offset + size]
+            first = offset == 0
+            result = call(gw, 'fs.write', {
+                'path': path, 'overwrite': first, 'append': not first, 'create_parent': first,
+                'data_base64': base64.b64encode(chunk).decode('ascii'),
+            })
+            written = result.get('bytes_written')
+            if (type(written) is not int or written != len(chunk)
+                    or result.get('path') not in (path, '/' + path)):
+                if created:
+                    cleanup_partial(gw, path)
+                return failure('gateway')
+            created = True
+            total += written
+    except Exception as exc:
+        auth = cli is not None and (isinstance(exc, cli.AuthError) or getattr(exc, 'status', None) in (401, 403))
+        timed_out = isinstance(exc, TimeoutError) or (cli is not None and cli.is_timeout(exc))
+        if created and not auth and not timed_out:
+            cleanup_partial(gw, path)
+        raise
     return {'ok': True, 'path': path, 'bytes_written': total}
 
 
@@ -97,7 +117,7 @@ def run(request, output=None):
         size = request.get('chunk_bytes', CHUNK_BYTES)
         if (not isinstance(path, str) or not path.startswith(ROOT) or '..' in path
                 or '\\' in path or not path.isprintable() or any(p in ('', '.') for p in path.split('/'))
-                or type(size) is not int or size <= 0):
+                or type(size) is not int or size <= 0 or size > CHUNK_BYTES):
             return failure('internal')
         data = base64.b64decode(request['data_base64'], validate=True)
     elif op in ('cancel', 'watch'):
@@ -114,7 +134,7 @@ def run(request, output=None):
             if op == 'watch':
                 return watch(gw, sid, output)
             if op == 'upload':
-                return upload(gw, path, data, size)
+                return upload(gw, path, data, size, cli)
             result = call(gw, 'chat.cancel', {'session_id': sid} if sid else {})
             if not isinstance(result.get('cancelled'), bool):
                 return failure('gateway')

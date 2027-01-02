@@ -345,9 +345,10 @@ test('with cleaning and uploads off, ticketed attachment metadata alone is not u
 })
 
 test('disabled and failed uploads quote a local notice; no empty cloud turn, no raw error, text still works', async t => {
-  const { bridge, compat, server } = setup(t, { uploadMedia: false })
+  const warns = []
+  const { bridge, compat, server } = setup(t, { uploadMedia: false, logger: { warn: msg => warns.push(msg) } })
   let attempts = 0
-  bridge.uploadFile = async () => { attempts++; throw new Error('private RPC detail') }
+  bridge.uploadFile = async () => { attempts++; throw Object.assign(new Error('private RPC detail'), { kind: 'gateway' }) }
   bridge.on('sent', () => bridge.msg(11, '文字答复'))
   for (const enabled of [false, true]) {
     compat.uploadMedia = enabled
@@ -363,6 +364,7 @@ test('disabled and failed uploads quote a local notice; no empty cloud turn, no 
     }
     assert.equal(attempts, enabled ? 2 : 0)
   }
+  assert.deepEqual(warns, ['Muse attachment upload failed (gateway)', 'Muse attachment upload failed (gateway)'])
   assert.deepEqual(bridge.sent.map(m => m.text), ['问题', '问题'])
 })
 

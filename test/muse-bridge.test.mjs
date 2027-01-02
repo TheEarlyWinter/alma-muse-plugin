@@ -645,12 +645,16 @@ calls = []
 class Gateway:
     def call_json(self, method, *, body):
         calls.append([method, body])
+        if method == 'fs.delete':
+            return {'path': '/' + body['path']}
         if mode == 'timeout': raise TimeoutError('hidden-diagnostic')
         if mode == 'gateway': raise cli.GatewayError('hidden-diagnostic')
+        if mode == 'gateway_second' and len(calls) >= 3: raise cli.GatewayError('hidden-diagnostic')
         if method == 'chat.cancel':
             return {'cancelled': bool(body), 'message_id': 'msg' if body else None}
         size = len(base64.b64decode(body['data_base64'], validate=True))
-        result = {'path': '/' + body['path'], 'bytes_written': size - int(mode == 'short'), 'append': body['append']}
+        short = mode == 'short' or (mode == 'short_second' and len(calls) >= 3)
+        result = {'path': '/' + body['path'], 'bytes_written': size - int(short), 'append': body['append']}
         return result if len(calls) % 2 == 0 else {'ok': True, 'result': result}
     def close(self): calls.append('close')
 def config():
@@ -693,9 +697,13 @@ test('actual Python helper: exact chunk flags, empty file, both response envelop
   assert.deepEqual(written.calls, ['config', ...['ab', 'cd', 'e'].map((text, i) => ['fs.write', {
     path: target, overwrite: i === 0, append: i > 0, create_parent: i === 0, data_base64: Buffer.from(text).toString('base64'),
   }]), 'close'])
-  const multi = await run({ ...upload, data_base64: Buffer.alloc(196609).toString('base64'), chunk_bytes: undefined })
-  assert.deepEqual(multi.calls.slice(1, -1).map(([, b]) => Buffer.from(b.data_base64, 'base64').length), [196608, 1])
-  assert.equal(multi.reply.bytes_written, 196609)
+  const multi = await run({ ...upload, data_base64: Buffer.alloc(46081).toString('base64'), chunk_bytes: undefined })
+  assert.deepEqual(multi.calls.slice(1, -1).map(([, b]) => Buffer.from(b.data_base64, 'base64').length), [46080, 1])
+  assert.equal(multi.reply.bytes_written, 46081)
+  const photo = await run({ ...upload, data_base64: Buffer.alloc(275127).toString('base64'), chunk_bytes: undefined })
+  assert.deepEqual(photo.calls.slice(1, -1).map(([, b]) => Buffer.from(b.data_base64, 'base64').length),
+    [46080, 46080, 46080, 46080, 46080, 44727])
+  assert.equal(photo.reply.bytes_written, 275127)
   const empty = await run({ ...upload, data_base64: '' })
   assert.equal(empty.reply.bytes_written, 0)
   assert.equal(empty.calls[1][1].data_base64, '')
@@ -704,7 +712,7 @@ test('actual Python helper: exact chunk flags, empty file, both response envelop
     assert.deepEqual(cancel.calls, ['config', ['chat.cancel', session_id ? { session_id } : {}], 'close'])
     assert.deepEqual(cancel.reply, { ok: true, cancelled: Boolean(session_id), message_id: session_id ? 'msg' : null })
   }
-  for (const invalid of [{ path: 'outside' }, { path: uploadRoot + '../other' }, { data_base64: '!' }, { chunk_bytes: 0 }]) {
+  for (const invalid of [{ path: 'outside' }, { path: uploadRoot + '../other' }, { data_base64: '!' }, { chunk_bytes: 0 }, { chunk_bytes: 46081 }]) {
     const result = await run({ ...upload, ...invalid })
     assert.deepEqual(result.calls, [], 'reject invalid uploads before loading config')
     assert.equal(result.reply.error.kind, 'internal')
@@ -715,6 +723,58 @@ test('actual Python helper: exact chunk flags, empty file, both response envelop
     assert.equal(result.reply.error.kind, mode === 'short' ? 'gateway' : mode)
     if (mode !== 'auth') assert.equal(result.calls.at(-1), 'close')
   }
+  for (const mode of ['short_second', 'gateway_second']) {
+    const result = await run(upload, mode)
+    assert.equal(result.reply.ok, false)
+    assert.equal(result.reply.error.kind, 'gateway')
+    assert.deepEqual(result.calls.slice(-2), [['fs.delete', { path: target, recursive: false }], 'close'])
+  }
+})
+
+test('default upload chunk stays safely inside muse-cli single-frame Noise 65535-byte ceiling', async t => {
+  let python
+  try { python = resolveMusePython() } catch { return t.skip('No Muse Python interpreter available') }
+  const script = fileURLToPath(new URL('../core/muse-gateway-helper.py', import.meta.url))
+  const check = `
+import base64, importlib.util, json, os, struct, sys, uuid
+from noise.connection import NoiseConnection, Keypair
+from muse_cli.gateway import ApplicationRequest, ServiceFrame, ServiceRequest, NoiseTransportFrame, SERVICE_IDS
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+worst_path = mod.ROOT + '1798906117840-11620Q-' + ('\\U0001f600' * 56)
+body = {'path': worst_path, 'overwrite': True, 'append': False, 'create_parent': True,
+        'data_base64': base64.b64encode(os.urandom(mod.CHUNK_BYTES)).decode('ascii')}
+req = ApplicationRequest(verb='POST', path='/fs/write', body=json.dumps(body).encode(), end_body=True)
+h1 = req.headers.add(); h1.key = 'x-request-id'; h1.value = str(uuid.uuid4())
+h2 = req.headers.add(); h2.key = 'content-type'; h2.value = 'application/json'
+sf = ServiceFrame(stream_id=999999); sf.request.CopyFrom(req)
+outer = ServiceRequest(service=SERVICE_IDS['daemon'], payload=sf.SerializeToString())
+fr = NoiseTransportFrame(chunk_id=struct.unpack('<q', os.urandom(8))[0], chunk_index=0, total_chunks=1, payload=outer.SerializeToString())
+pt = fr.SerializeToString()
+a = NoiseConnection.from_name(b'Noise_XX_25519_AESGCM_SHA256')
+b = NoiseConnection.from_name(b'Noise_XX_25519_AESGCM_SHA256')
+a.set_as_initiator(); b.set_as_responder()
+a.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
+b.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
+a.start_handshake(); b.start_handshake()
+b.read_message(a.write_message(b'')); a.read_message(b.write_message(b'')); b.read_message(a.write_message(b''))
+ct = bytes(a.encrypt(pt))
+assert b.decrypt(ct) == pt
+print(json.dumps({'chunk_bytes': mod.CHUNK_BYTES, 'pt_len': len(pt), 'ct_len': len(ct)}))
+`
+  const out = await new Promise((resolve, reject) => {
+    execFile(python, ['-B', '-X', 'utf8', '-c', check, script], {
+      shell: false, windowsHide: true, timeout: 10000,
+    }, (error, stdout, stderr) => {
+      if (error) return reject(error)
+      try { resolve({ stdout: JSON.parse(stdout), stderr }) } catch (err) { reject(err) }
+    })
+  })
+  assert.equal(out.stderr, '')
+  assert.equal(out.stdout.chunk_bytes, 46080)
+  assert.ok(out.stdout.pt_len <= 65519, `plaintext ${out.stdout.pt_len} exceeds Noise 65519 ceiling`)
+  assert.ok(out.stdout.ct_len <= 65535, `ciphertext ${out.stdout.ct_len} exceeds Noise 65535 ceiling`)
 })
 
 test('embedded watch helper isolates session, skips partial starts and appends ordered Unicode', async t => {

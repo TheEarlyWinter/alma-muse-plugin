@@ -636,13 +636,16 @@ export class MuseBridgeClient extends EventEmitter {
     return response
   }
 
-  async uploadFile({ filename = 'attachment.bin', mimeType = 'application/octet-stream', dataBase64, remotePath, timeoutMs = 60000 } = {}) {
+  async uploadFile({ filename = 'attachment.bin', mimeType = 'application/octet-stream', dataBase64, remotePath, timeoutMs } = {}) {
     // MIME is used by the caller's attachment prompt, not by fs.write.
     const target = remotePath ?? `${UPLOAD_ROOT}${Date.now()}-${randomToken(4)}-${uploadName(filename)}`
     if (!validUploadPath(target) || typeof dataBase64 !== 'string') {
       throw new MuseBridgeError('Invalid Muse upload path or data', { kind: 'bad_request' })
     }
-    const res = await this.#gateway({ op: 'upload', path: target, data_base64: dataBase64 }, timeoutMs)
+    const approxBytes = Math.floor((dataBase64.length * 3) / 4)
+    const chunks = Math.max(1, Math.ceil(approxBytes / 46080))
+    const effectiveTimeoutMs = timeoutMs ?? Math.min(180000, Math.max(60000, chunks * 600 + 30000))
+    const res = await this.#gateway({ op: 'upload', path: target, data_base64: dataBase64 }, effectiveTimeoutMs)
     const uploaded = typeof res.path === 'string' ? res.path.replace(/^\/+/, '') : ''
     if (uploaded !== target || !Number.isSafeInteger(res.bytes_written) || res.bytes_written < 0) {
       throw new MuseBridgeError('Invalid Muse upload result', { kind: 'gateway' })

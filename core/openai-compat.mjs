@@ -575,9 +575,13 @@ export class OpenAICompatServer {
           cancellable(this.bridge.uploadFile({ filename, mimeType, dataBase64 }), signal))
         if (!path) throw new Error('Missing upload path')
         uploaded.push({ filename, mimeType, kind, path })
-      } catch {
+      } catch (error) {
         signal.throwIfAborted()
         // Never echo an RPC error (which may include local paths or the payload).
+        const kindLabel = ['auth', 'gateway', 'timeout', 'bad_request', 'spawn', 'transport', 'stopped', 'internal'].includes(error?.kind)
+          ? error.kind
+          : 'internal'
+        this.logger?.warn?.(`Muse attachment upload failed (${kindLabel})`)
         warnings.push(`附件上传失败：${filename}`)
       }
     }
