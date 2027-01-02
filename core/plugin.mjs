@@ -4,7 +4,7 @@ import { createAlmaDispatchTools, createDispatchRunner } from './alma-tools.mjs'
 import { ApprovalsManager } from './approvals.mjs'
 import { MuseMcpService } from './mcp-service.mjs'
 import { McpStateStore } from './mcp-state.mjs'
-import { McpCompletionWatcher } from './mcp-watcher.mjs'
+import { createHerdrWatcherRunner, McpCompletionWatcher } from './mcp-watcher.mjs'
 import { MirrorCoordinator } from './mirror.mjs'
 import { MuseBridgeClient } from './muse-bridge.mjs'
 import { OpenAICompatServer } from './openai-compat.mjs'
@@ -156,12 +156,19 @@ export async function activate(context, deps = {}) {
     let currentWakeOnComplete = settings.mcpWakeOnComplete !== false
     const runner = deps.runner ?? createAlmaRunner({ signal: controller.signal })
     const dispatchRunner = deps.dispatchRunner ?? deps.runner ?? createDispatchRunner({ signal: controller.signal })
+    // Only the watcher needs tab_id/sleeping identity from the loopback API.
+    // When tests inject a custom runner without fetchImpl/almaApiBase, keep
+    // the injected runner unwrapped so unit tests never hit a real port.
+    const useHerdrApi = Boolean(deps.fetchImpl || deps.almaApiBase || (!deps.runner && !deps.dispatchRunner))
+    const watcherRunner = useHerdrApi
+      ? createHerdrWatcherRunner(dispatchRunner, { almaApiBase: deps.almaApiBase, fetchImpl: deps.fetchImpl })
+      : dispatchRunner
     bridge = deps.bridge ?? new MuseBridgeClient({ pythonPath: settings.musePythonPath, stateStore, logger })
     bridge.sessionRoutingMode = routing(settings.sessionRoutingMode)
     const mirror = keep(deps.mirror ?? new MirrorCoordinator())
     const watcher = keep(deps.watcher ?? new McpCompletionWatcher({
       mcpStore,
-      runner: dispatchRunner,
+      runner: watcherRunner,
       bridge,
       mirror,
       context,

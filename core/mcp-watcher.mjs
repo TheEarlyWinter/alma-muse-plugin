@@ -26,7 +26,8 @@ const HERDR_CANCELLED_WORDS = new Set([
   'stopped', 'killed', 'terminated', 'dismissed',
 ])
 const HERDR_DONE_WORDS = new Set(['done', 'finished', 'complete', 'completed', 'succeeded', 'success', 'ok'])
-const HERDR_IDLE_WORDS = new Set(['idle', 'ready', 'inactive'])
+const HERDR_IDLE_WORDS = new Set(['idle', 'ready', 'inactive', 'asleep', 'sleeping'])
+const PANE_REUSED_SUMMARY = '原 Herdr 终端会话已关闭，终端号已被其他会话复用，已停止监听以避免串台。'
 
 const ANSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 const SEPARATOR_LINE_PATTERN = /^[\s|+\-─═┼┴┬┌┐└┘├┤:]+$/
@@ -91,6 +92,91 @@ function mapHerdrToOutcome(status) {
   return 'completed'
 }
 
+function isSleepingStatusWord(raw) {
+  const norm = normalizeWord(raw)
+  return norm === 'asleep' || norm === 'sleeping'
+}
+
+function parseLoopbackBase(value) {
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    if (url.username || url.password) return null
+    const host = url.hostname.toLowerCase()
+    if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) return null
+    return url
+  } catch {
+    return null
+  }
+}
+
+function combinedTimeoutSignal(callerSignal) {
+  const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(5000)
+    : null
+  if (!callerSignal) return timeoutSignal ?? undefined
+  if (!timeoutSignal) return callerSignal
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeoutSignal, callerSignal])
+  const controller = new AbortController()
+  const onAbort = () => {
+    try { controller.abort(callerSignal.reason) } catch { controller.abort() }
+  }
+  if (callerSignal.aborted) onAbort()
+  else callerSignal.addEventListener?.('abort', onAbort, { once: true })
+  timeoutSignal.addEventListener?.('abort', onAbort, { once: true })
+  return controller.signal
+}
+
+export function createHerdrWatcherRunner(runner, { almaApiBase, fetchImpl } = {}) {
+  return async (args, options) => {
+    if (!Array.isArray(args) || args[0] !== 'herdr' || args[1] !== 'chats') return runner(args, options)
+    const baseValue = almaApiBase ?? process.env.ALMA_API_URL ?? 'http://127.0.0.1:23001'
+    const baseUrl = parseLoopbackBase(baseValue)
+    const doFetch = fetchImpl ?? globalThis.fetch
+    if (!baseUrl || typeof doFetch !== 'function' || typeof runner !== 'function') return runner(args, options)
+    let rows = null
+    try {
+      const url = new URL('/api/herdr/workspaces', baseUrl)
+      const res = await doFetch(url.href, {
+        method: 'GET',
+        redirect: 'error',
+        signal: combinedTimeoutSignal(options?.signal),
+      })
+      if (res?.ok) {
+        const data = await res.json()
+        if (Array.isArray(data?.workspaces)) {
+          rows = []
+          for (const ws of data.workspaces) {
+            if (!ws || typeof ws !== 'object') continue
+            const chats = Array.isArray(ws.chats) ? ws.chats : []
+            for (const c of chats) {
+              if (!c || typeof c !== 'object') continue
+              const pane = c.pane_id ?? null
+              const status = c.status ?? null
+              if (typeof pane !== 'string' || !pane.trim()) continue
+              if (typeof status !== 'string' || !status.trim()) continue
+              rows.push({
+                pane,
+                status,
+                agent: c.agent ?? null,
+                title: c.title ?? null,
+                sleeping: c.sleeping === true,
+                tab_id: c.tab_id ?? null,
+                workspace_id: ws.workspace_id ?? null,
+                sessionId: c.tab_id ? [ws.workspace_id, c.tab_id, c.agent ?? ''].join('/') : null,
+              })
+            }
+          }
+        }
+      }
+    } catch {
+      rows = null
+    }
+    if (rows !== null) return { stdout: JSON.stringify(rows), code: 0 }
+    return runner(args, options)
+  }
+}
+
 export function parseHerdrChats(output) {
   const cleaned = stripAnsi(output).trim()
   if (!cleaned) return []
@@ -106,7 +192,26 @@ export function parseHerdrChats(output) {
           const pane = String(item.pane ?? item.pane_id ?? item.paneId ?? item.id ?? '').trim()
           const rawStatus = item.status ?? item.state ?? null
           if (!pane) return null
-          return { pane, status: normalizeHerdrStatus(rawStatus), rawStatus: rawStatus ? String(rawStatus) : null }
+          const agent = item.agent ?? null
+          const tabIdRaw = item.tab_id ?? item.tabId ?? null
+          const tabId = tabIdRaw ? String(tabIdRaw) : null
+          const explicitSessionId = item.sessionId ?? item.session_id ?? null
+          let sessionId = explicitSessionId ? String(explicitSessionId) : null
+          if (!sessionId && tabId) {
+            const workspaceId = item.workspace_id ?? item.workspaceId ?? null
+            sessionId = [workspaceId, tabId, agent ?? ''].join('/')
+          }
+          const sleeping = item.sleeping === true || isSleepingStatusWord(rawStatus)
+          return {
+            pane,
+            status: normalizeHerdrStatus(rawStatus),
+            rawStatus: rawStatus ? String(rawStatus) : null,
+            sessionId,
+            tabId,
+            sleeping,
+            agent,
+            title: item.title ?? null,
+          }
         }).filter(Boolean)
       }
     } catch {}
@@ -114,8 +219,14 @@ export function parseHerdrChats(output) {
 
   const rows = []
   for (const rawLine of cleaned.split(/\r?\n/)) {
-    const line = rawLine.trim()
+    let line = rawLine.trim()
     if (!line || SEPARATOR_LINE_PATTERN.test(line)) continue
+    let sleepingMarker = false
+    if (/\s+\[sleeping\]\s*$/i.test(line)) {
+      sleepingMarker = true
+      line = line.replace(/\s+\[sleeping\]\s*$/i, '').trim()
+      if (!line) continue
+    }
     // Native Alma Herdr line: "hc:t55 agy idle title..." or "hc:t57 codex waiting for input ..."
     const native = /^(hc:t[\w-]+|t\d+)\s+(agy|codex|claude|opencode|pi|omp|amp|devin|hermes|grok|codebuddy|dim|none)\s+(.+)$/i.exec(line)
     if (native) {
@@ -123,7 +234,18 @@ export function parseHerdrChats(output) {
       const m = /^(waiting for (?:input|approval|permission)|awaiting (?:input|approval|permission)|needs (?:input|approval|permission)|in progress|\S+)(?:\s+(.*))?$/i.exec(rest)
       const rawStatus = m?.[1] ?? ''
       const status = normalizeHerdrStatus(rawStatus)
-      if (status) rows.push({ pane, agent, status, rawStatus, title: m?.[2] ?? null })
+      if (status) {
+        rows.push({
+          pane,
+          agent,
+          status,
+          rawStatus,
+          title: m?.[2] ?? null,
+          sessionId: null,
+          tabId: null,
+          sleeping: sleepingMarker || isSleepingStatusWord(rawStatus),
+        })
+      }
       continue
     }
     // Pipe-delimited fallback: "hc:t57 | idle | title"
@@ -131,7 +253,18 @@ export function parseHerdrChats(output) {
       const cells = line.replace(/^[|│]+|[|│]+$/g, '').split(/[|│]/).map(c => c.trim())
       if (cells.length >= 2) {
         const status = normalizeHerdrStatus(cells[1])
-        if (cells[0] && status) rows.push({ pane: cells[0], status, rawStatus: cells[1], title: cells[2] ?? null })
+        if (cells[0] && status) {
+          rows.push({
+            pane: cells[0],
+            status,
+            rawStatus: cells[1],
+            title: cells[2] ?? null,
+            agent: null,
+            sessionId: null,
+            tabId: null,
+            sleeping: sleepingMarker || isSleepingStatusWord(cells[1]),
+          })
+        }
       }
       continue
     }
@@ -142,7 +275,16 @@ export function parseHerdrChats(output) {
         const candidate = tokens.slice(1, 1 + len).join(' ')
         const status = normalizeHerdrStatus(candidate)
         if (status) {
-          rows.push({ pane: tokens[0], status, rawStatus: candidate, title: tokens.slice(1 + len).join(' ') || null })
+          rows.push({
+            pane: tokens[0],
+            status,
+            rawStatus: candidate,
+            title: tokens.slice(1 + len).join(' ') || null,
+            agent: null,
+            sessionId: null,
+            tabId: null,
+            sleeping: sleepingMarker || isSleepingStatusWord(candidate),
+          })
           break
         }
       }
@@ -241,10 +383,13 @@ function isFinalThreadOutcome(input, output) {
 export function formatWakeMessage(task, { status, summary }) {
   const kindLabel = task.kind === 'herdr' ? 'Herdr 编程线程' : 'Alma 对话线程'
   const target = task.kind === 'herdr' ? (task.pane || '未知 pane') : (task.thread_id || '未知 thread_id')
+  const isPaneReused = status === 'cancelled' && typeof summary === 'string' && summary.includes('已被其他会话复用')
   const actionHint = task.kind === 'herdr'
-    ? (status === 'awaiting_input'
-        ? `该编码线程正在等待交互确认或输入，请先用 alma_herdr_read(pane="${target}") 查看屏幕提示，再决定用 alma_herdr_answer / alma_herdr_send 继续或请示用户。`
-        : `请调用 alma_herdr_read(pane="${target}") 核验完整输出与检查结果，再向用户汇报或继续调度。`)
+    ? (isPaneReused
+        ? '原终端会话已关闭且终端号已被其他会话复用，请勿读取该终端号当前输出，也不要向其发送指令；请重新创建终端或请示用户。'
+        : status === 'awaiting_input'
+          ? `该编码线程正在等待交互确认或输入，请先用 alma_herdr_read(pane="${target}") 查看屏幕提示，再决定用 alma_herdr_answer / alma_herdr_send 继续或请示用户。`
+          : `请调用 alma_herdr_read(pane="${target}") 核验完整输出与检查结果，再向用户汇报或继续调度。`)
     : `请调用 alma_thread_read(thread_id="${target}") 核验完整回复，再向用户汇报或继续调度。`
   const lines = [
     '[Alma 任务状态回调]',
@@ -391,8 +536,9 @@ export class McpCompletionWatcher {
       seen_working: false,
       existedBeforeDispatch: Boolean(task.pane || task.thread_id),
     }
-    if (task.kind === 'herdr' && task.pane && this.runner) {
-      enriched.baseline = await this.#captureHerdrBaseline(task.pane)
+    if (task.kind === 'herdr' && this.runner) {
+      enriched.baseline = await this.#captureHerdrBaseline(task.pane || null)
+      enriched.pane_session_id = task.pane ? (enriched.baseline?.sessionId ?? null) : null
     }
     // Atomically supersede any older active watch or pending wake for the same target.
     const saved = await this.mcpStore.reserveTask(enriched, { supersedeTarget: true })
@@ -448,15 +594,51 @@ export class McpCompletionWatcher {
   async #captureHerdrBaseline(pane) {
     try {
       const chats = await this.runner(['herdr', 'chats'], { timeoutMs: 8000 })
-      const row = parseHerdrChats(chats?.stdout ?? '').find(item => item.pane === pane)
+      const rows = parseHerdrChats(chats?.stdout ?? '')
+      const paneIds = rows.map(row => row.pane)
+      const paneSessions = {}
+      for (const row of rows) {
+        if (row.sessionId) paneSessions[row.pane] = row.sessionId
+      }
+      if (!pane) {
+        return {
+          existed: false,
+          status: null,
+          sleeping: false,
+          sessionId: null,
+          tabId: null,
+          paneIds,
+          paneSessions,
+          outputHash: null,
+        }
+      }
+      const row = rows.find(item => item.pane === pane)
       let outputHash = null
       try {
         const read = await this.runner(['herdr', 'read', '--pane', pane, '--lines', String(this.readLines)], { timeoutMs: 8000 })
         outputHash = hashText(stripAnsi(read?.stdout ?? ''))
       } catch {}
-      return { existed: Boolean(row), status: row?.status ?? null, outputHash }
+      return {
+        existed: Boolean(row),
+        status: row?.status ?? null,
+        sleeping: row?.sleeping === true,
+        sessionId: row?.sessionId ?? null,
+        tabId: row?.tabId ?? row?.tab_id ?? null,
+        paneIds,
+        paneSessions,
+        outputHash,
+      }
     } catch {
-      return { existed: true, status: null, outputHash: null }
+      return {
+        existed: Boolean(pane),
+        status: null,
+        sleeping: false,
+        sessionId: null,
+        tabId: null,
+        paneIds: [],
+        paneSessions: {},
+        outputHash: null,
+      }
     }
   }
 
@@ -545,6 +727,11 @@ export class McpCompletionWatcher {
       const nowMs = this.now()
       current.status = outcome
       current.outcome_status = outcome
+      if (current.kind === 'herdr' || task.kind === 'herdr') {
+        const lastSessionId = current.pane_session_id ?? task.pane_session_id
+          ?? current.baseline?.sessionId ?? task.baseline?.sessionId ?? null
+        if (lastSessionId) current.last_pane_session_id = lastSessionId
+      }
       current.summary = cleanSummary
       current.completed_at = new Date(nowMs).toISOString()
       current.updated_at = current.completed_at
@@ -590,7 +777,8 @@ export class McpCompletionWatcher {
     if (this.#disposed || !this.enabled || !this.runner || this.#polling) return
     this.#polling = true
     try {
-      const tasks = (await this.mcpStore.listTasks())
+      const allTasks = await this.mcpStore.listTasks()
+      const tasks = allTasks
         .filter(task => task.kind === 'herdr' && task.status === 'watching' && task.pane)
       if (!tasks.length) return
 
@@ -611,11 +799,52 @@ export class McpCompletionWatcher {
 
       for (const task of tasks) {
         const row = byPane.get(task.pane)
-        if (!row || !row.status) continue
+        if (!row) continue
+
+        const rowSessionId = row.sessionId ?? null
+        const existedBefore = Boolean(task.existedBeforeDispatch)
+        const lockedSessionId = task.pane_session_id
+          ?? (existedBefore ? (task.baseline?.sessionId ?? null) : null)
+
+        // Pane-ID reuse: a locked identity now points at a different session.
+        // Never read that pane: its output belongs to another session/project.
+        if (lockedSessionId && rowSessionId && rowSessionId !== lockedSessionId) {
+          await this.#completeAndEnqueueWake(task, 'cancelled', PANE_REUSED_SUMMARY)
+          continue
+        }
+
+        if (!existedBefore && rowSessionId) {
+          const staleSessionIds = new Set()
+          const preDispatchSessionId = task.baseline?.paneSessions?.[task.pane]
+          if (preDispatchSessionId) staleSessionIds.add(preDispatchSessionId)
+          if (typeof task.baseline?.sessionId === 'string' && task.baseline.sessionId) {
+            staleSessionIds.add(task.baseline.sessionId)
+          }
+          for (const other of allTasks) {
+            if (other.task_id === task.task_id) continue
+            if (other.kind !== 'herdr' || other.pane !== task.pane) continue
+            if (!TERMINAL_OUTCOMES.has(other.status) && other.status !== 'superseded') continue
+            const previousSessionId = other.last_pane_session_id
+              ?? other.lastPaneIdentity?.sessionId ?? other.pane_session_id ?? null
+            if (previousSessionId) staleSessionIds.add(previousSessionId)
+          }
+          if (staleSessionIds.has(rowSessionId)) continue
+          if (!lockedSessionId) {
+            await this.mcpStore.bindTask(task.task_id, { pane_session_id: rowSessionId })
+            task.pane_session_id = rowSessionId
+          }
+        } else if (rowSessionId && !task.pane_session_id) {
+          const sessionToLock = lockedSessionId ?? rowSessionId
+          await this.mcpStore.bindTask(task.task_id, { pane_session_id: sessionToLock })
+          task.pane_session_id = sessionToLock
+        }
+
+        if (!row.status) continue
 
         if (row.status === 'working') {
           if (!task.seen_working) {
             await this.mcpStore.bindTask(task.task_id, { seen_working: true })
+            task.seen_working = true
           }
           continue
         }
@@ -625,6 +854,16 @@ export class McpCompletionWatcher {
         let rawOutput = null
         if (task.seen_working) {
           finished = true
+        } else if (row.status === 'idle' && row.sleeping === true) {
+          // Sleeping idle before ever working: keep watching. For an existing
+          // pane, only an output-hash change signals a fast turn that already
+          // completed and went back to sleep between poll ticks.
+          if (existedBefore && task.baseline?.outputHash) {
+            rawOutput = await this.#readHerdrTail(task.pane)
+            if (rawOutput !== null && hashText(stripAnsi(rawOutput)) !== task.baseline.outputHash) {
+              finished = true
+            }
+          }
         } else if (NON_STALE_IMMEDIATE_STATUSES.has(row.status)) {
           if (!task.existedBeforeDispatch || task.baseline?.status !== row.status) {
             finished = true
@@ -725,7 +964,10 @@ export class McpCompletionWatcher {
         let claimedPayload = null
         await this.mcpStore.transaction(state => {
           const current = state.watchedTasks[task.task_id]
-          if (!current || current.wake_status !== 'pending' || current.status === 'cancelled') return
+          if (!current || current.wake_status !== 'pending') return
+          // A user-cancelled watch must never wake; a terminal 'cancelled'
+          // outcome (e.g. pane-ID reuse) carries a pending wake that must send.
+          if (current.status === 'cancelled' && current.outcome_status !== 'cancelled') return
           const round = current.round ?? 1
           if (Number.isInteger(current.last_notified_round) && current.last_notified_round >= round) {
             current.wake_status = 'sent'
